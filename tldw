@@ -1,0 +1,266 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#   "yt-dlp>=2026",
+#   "mlx-whisper>=0.4",
+# ]
+# ///
+"""tldw — YouTube 다운로드 / 텍스트 추출 / Claude Code 요약 CLI."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError
+
+DEFAULT_OUT = Path.home() / "Downloads" / "yt"
+WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
+DEFAULT_SUM_PROMPT = "이 영상 스크립트의 핵심을 3~5줄로 요약해줘."
+
+
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr)
+
+
+# ============================ dl =============================
+
+def cmd_dl(args: argparse.Namespace) -> int:
+    args.out.mkdir(parents=True, exist_ok=True)
+    opts: dict = {
+        "outtmpl": str(args.out / "%(title).200s [%(id)s].%(ext)s"),
+    }
+    if args.audio:
+        opts["format"] = "bestaudio[ext=m4a]/bestaudio"
+    else:
+        opts["format"] = "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/b"
+        opts["merge_output_format"] = "mp4"
+    if args.cookies:
+        opts["cookiesfrombrowser"] = (args.cookies,)
+
+    try:
+        with YoutubeDL(opts) as ydl:
+            ydl.download([args.url])
+    except DownloadError as e:
+        msg = str(e)
+        log(f"\nDownload failed: {msg}")
+        if any(s in msg for s in ("403", "Sign in to confirm", "bot", "SABR", "PO Token")):
+            log("Hint: try `--cookies firefox` (or chrome/safari).")
+        return 1
+    return 0
+
+
+# =========================== text ============================
+
+def _probe_subtitles(url: str, lang: str | None) -> tuple[str, bool] | None:
+    with YoutubeDL({"quiet": True, "skip_download": True, "no_warnings": True}) as ydl:
+        info = ydl.extract_info(url, download=False)
+    manual = info.get("subtitles") or {}
+    auto = info.get("automatic_captions") or {}
+    original = info.get("language")
+
+    if lang is not None:
+        for c in (lang, "en"):
+            if c in manual:
+                return c, False
+        for c in (lang, "en"):
+            if c in auto:
+                return c, True
+        return None
+
+    if original and original in manual:
+        return original, False
+    if manual:
+        return next(iter(manual)), False
+    if original and original in auto:
+        return original, True
+    if "en" in auto:
+        return "en", True
+    if auto:
+        return next(iter(auto)), True
+    return None
+
+
+def _download_subtitle(url: str, lang: str, is_auto: bool, tmpdir: Path) -> Path | None:
+    opts = {
+        "skip_download": True,
+        "writesubtitles": not is_auto,
+        "writeautomaticsub": is_auto,
+        "subtitleslangs": [lang],
+        "subtitlesformat": "vtt",
+        "outtmpl": str(tmpdir / "%(id)s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 5,
+        "extractor_retries": 3,
+        "sleep_interval_requests": 1,
+    }
+    with YoutubeDL(opts) as ydl:
+        ydl.download([url])
+    vtts = sorted(tmpdir.glob("*.vtt"))
+    return vtts[0] if vtts else None
+
+
+def _parse_vtt(content: str) -> str:
+    lines: list[str] = []
+    for raw in content.splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        if raw.startswith(("WEBVTT", "NOTE", "STYLE", "Kind:", "Language:")):
+            continue
+        if "-->" in raw:
+            continue
+        if re.fullmatch(r"\d+", raw):
+            continue
+        cleaned = re.sub(r"<[^>]+>", "", raw)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if cleaned:
+            lines.append(cleaned)
+    merged: list[str] = []
+    for line in lines:
+        if merged:
+            prev = merged[-1]
+            if line == prev:
+                continue
+            if line.startswith(prev + " "):
+                merged[-1] = line
+                continue
+        merged.append(line)
+    return "\n".join(merged)
+
+
+def _download_audio(url: str, tmpdir: Path) -> Path:
+    opts = {
+        "format": "bestaudio[ext=m4a]/bestaudio",
+        "outtmpl": str(tmpdir / "%(id)s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 5,
+        "fragment_retries": 5,
+        "extractor_retries": 3,
+    }
+    with YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        return Path(ydl.prepare_filename(info))
+
+
+def _transcribe(audio_path: Path, lang: str | None) -> str:
+    import mlx_whisper
+
+    kwargs: dict = {"path_or_hf_repo": WHISPER_MODEL}
+    if lang:
+        kwargs["language"] = lang
+    result = mlx_whisper.transcribe(str(audio_path), **kwargs)
+    return result["text"].strip()
+
+
+def extract_text(url: str, lang: str | None, force_stt: bool) -> str:
+    tmpdir = Path(tempfile.mkdtemp(prefix="tldw-"))
+    try:
+        if not force_stt:
+            hint = f"lang={lang}" if lang else "auto-detect"
+            log(f"[1/2] Checking subtitles ({hint})...")
+            probe = _probe_subtitles(url, lang)
+            if probe:
+                chosen, is_auto = probe
+                kind = "auto" if is_auto else "manual"
+                log(f"      Found {kind} subtitles ({chosen}).")
+                vtt = _download_subtitle(url, chosen, is_auto, tmpdir)
+                if vtt:
+                    text = _parse_vtt(vtt.read_text(encoding="utf-8"))
+                    if text.strip():
+                        return text
+                log("      Subtitles empty. Falling back to STT.")
+            else:
+                log("      No subtitles. Falling back to STT.")
+        log(f"[2/2] Downloading audio + running {WHISPER_MODEL}...")
+        audio = _download_audio(url, tmpdir)
+        return _transcribe(audio, lang)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def cmd_text(args: argparse.Namespace) -> int:
+    try:
+        print(extract_text(args.url, args.lang, args.force_stt))
+        return 0
+    except Exception as e:
+        log(f"\nFailed: {e}")
+        return 1
+
+
+# ============================ sum ============================
+
+def cmd_sum(args: argparse.Namespace) -> int:
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        log("Error: `claude` CLI not found on PATH. Install Claude Code first.")
+        return 2
+    try:
+        text = extract_text(args.url, args.lang, args.force_stt)
+    except Exception as e:
+        log(f"\nText extraction failed: {e}")
+        return 1
+
+    log(f"      Extracted {len(text):,} chars. Sending to Claude...\n")
+    full_prompt = f"{args.prompt}\n\n---\n\n{text}"
+    try:
+        subprocess.run(
+            [claude_bin, "-p", full_prompt],
+            check=True,
+            stdout=sys.stdout,
+            stderr=sys.stderr,
+        )
+    except subprocess.CalledProcessError as e:
+        log(f"Claude CLI returned {e.returncode}.")
+        return e.returncode
+    return 0
+
+
+# =========================== main ============================
+
+def main() -> int:
+    p = argparse.ArgumentParser(
+        prog="tldw",
+        description="YouTube 다운로드 / 텍스트 추출 / Claude Code 요약 CLI.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="{dl,text,sum}")
+
+    p_dl = sub.add_parser("dl", help="영상 다운로드 (기본 mp4) 또는 --audio 로 오디오만")
+    p_dl.add_argument("url")
+    p_dl.add_argument("--audio", action="store_true", help="오디오만 m4a (기본: 영상+오디오 mp4)")
+    p_dl.add_argument("--out", type=Path, default=DEFAULT_OUT, help=f"출력 디렉토리 (기본: {DEFAULT_OUT})")
+    p_dl.add_argument(
+        "--cookies",
+        choices=["firefox", "chrome", "chromium", "safari", "edge", "brave"],
+        help="해당 브라우저 쿠키 사용 (403 뜨면 firefox 추천)",
+    )
+    p_dl.set_defaults(func=cmd_dl)
+
+    p_text = sub.add_parser("text", help="자막 또는 STT로 평문 텍스트만 추출 (stdout)")
+    p_text.add_argument("url")
+    p_text.add_argument("--lang", default=None, help="언어 강제 (예: ko, en). 기본: 자동 감지")
+    p_text.add_argument("--force-stt", action="store_true", help="자막 무시하고 Whisper 강제")
+    p_text.set_defaults(func=cmd_text)
+
+    p_sum = sub.add_parser("sum", help="텍스트 추출 후 Claude Code에 요약 요청")
+    p_sum.add_argument("url")
+    p_sum.add_argument("--lang", default=None, help="언어 강제 (예: ko, en). 기본: 자동 감지")
+    p_sum.add_argument("--force-stt", action="store_true", help="자막 무시하고 Whisper 강제")
+    p_sum.add_argument("--prompt", default=DEFAULT_SUM_PROMPT, help=f"Claude에 줄 프롬프트 (기본: {DEFAULT_SUM_PROMPT!r})")
+    p_sum.set_defaults(func=cmd_sum)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
